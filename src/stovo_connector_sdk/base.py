@@ -115,6 +115,15 @@ class BaseConnector(ABC):
             title=resource_id,
         )
 
+    def extra_router(
+        self,
+        *,
+        verify_auth: Any | None = None,
+        state_file: str | None = None,
+    ) -> Any | None:
+        """Optionally return an extra FastAPI APIRouter mounted under `/connectors/{kind}`."""
+        return None
+
     @classmethod
     def serve(
         cls,

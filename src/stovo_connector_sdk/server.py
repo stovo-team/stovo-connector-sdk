@@ -160,18 +160,42 @@ def create_connector_router(
     return router
 
 
-def create_connector_app(connector: BaseConnector, auth_token: str | None = None) -> FastAPI:
+def create_connector_app(
+    connector: BaseConnector,
+    auth_token: str | None = None,
+    *,
+    state_file: str | None = None,
+) -> FastAPI:
     """Create a FastAPI application serving the Stovo Connector Protocol for a single connector."""
     app = FastAPI(title="Stovo External Connector", version="0.1.0")
     verify_auth = _build_auth_verifier(auth_token)
     router = create_connector_router(connector, verify_auth=verify_auth)
     app.include_router(router)
+    extra = connector.extra_router(verify_auth=verify_auth, state_file=state_file)
+    if extra is not None:
+        app.include_router(extra)
     return app
+
+
+def _normalize_connectors(
+    connectors: Mapping[str, BaseConnector] | Sequence[BaseConnector],
+) -> dict[str, BaseConnector]:
+    if isinstance(connectors, Mapping):
+        return dict(connectors)
+    out: dict[str, BaseConnector] = {}
+    for c in connectors:
+        k = getattr(c, "kind", None) or c.__class__.__name__.lower().removesuffix("connector")
+        out[k] = c
+    return out
 
 
 def create_multi_connector_app(
     connectors: Mapping[str, BaseConnector] | Sequence[BaseConnector],
     auth_token: str | None = None,
+    *,
+    state_file: str | None = None,
+    connector_loader: Callable[[], Mapping[str, BaseConnector] | Sequence[BaseConnector]] | None = None,
+    runtime_connector_kinds: set[str] | None = None,
 ) -> FastAPI:
     """Create a FastAPI application serving multiple connectors in a single process.
 
@@ -181,32 +205,60 @@ def create_multi_connector_app(
     app = FastAPI(title="Stovo Multi-Connector Host", version="0.1.0")
     verify_auth = _build_auth_verifier(auth_token)
 
-    # Normalize to dictionary {kind: connector}
-    connector_map: dict[str, BaseConnector] = {}
-    if isinstance(connectors, Mapping):
-        connector_map = dict(connectors)
-    else:
-        for c in connectors:
-            k = getattr(c, "kind", None) or c.__class__.__name__.lower().removesuffix("connector")
-            connector_map[k] = c
+    connector_map = _normalize_connectors(connectors)
+    builtin_kinds = set(connector_map.keys()) - set(runtime_connector_kinds or set())
+    runtime_kinds: set[str] = set(runtime_connector_kinds or set())
+
+    def _mount_connector(kind: str, conn: BaseConnector) -> None:
+        router = create_connector_router(conn, verify_auth=verify_auth)
+        app.include_router(router, prefix=f"/connectors/{kind}", tags=[kind])
+        extra = conn.extra_router(verify_auth=verify_auth, state_file=state_file)
+        if extra is not None:
+            app.include_router(extra, prefix=f"/connectors/{kind}", tags=[kind])
 
     @app.get("/health")
     async def health():
         return {
             "status": "ok",
             "connectors": list(connector_map.keys()),
+            "runtime_connectors": sorted(runtime_kinds),
         }
 
     @app.get("/connectors", dependencies=[Depends(verify_auth)])
     async def list_connectors():
         return {
             "connectors": list(connector_map.keys()),
+            "runtime_connectors": sorted(runtime_kinds),
+        }
+
+    @app.post("/connectors/reload", dependencies=[Depends(verify_auth)])
+    async def reload_connectors():
+        if connector_loader is None:
+            raise HTTPException(
+                status_code=status.HTTP_501_NOT_IMPLEMENTED,
+                detail="Dynamic connector loader is not configured",
+            )
+        discovered = _normalize_connectors(connector_loader())
+        added: list[str] = []
+        for kind, conn in discovered.items():
+            if kind in builtin_kinds:
+                continue
+            if kind not in connector_map:
+                connector_map[kind] = conn
+                _mount_connector(kind, conn)
+                added.append(kind)
+            else:
+                connector_map[kind] = conn
+            runtime_kinds.add(kind)
+        return {
+            "status": "reloaded",
+            "connectors": list(connector_map.keys()),
+            "added": added,
         }
 
     # Mount per-connector routers under /connectors/{kind}
     for kind, conn in connector_map.items():
-        router = create_connector_router(conn, verify_auth=verify_auth)
-        app.include_router(router, prefix=f"/connectors/{kind}", tags=[kind])
+        _mount_connector(kind, conn)
 
     # Helper to resolve connector for root fallback
     def _resolve_connector(

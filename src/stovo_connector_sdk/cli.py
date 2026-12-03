@@ -219,11 +219,18 @@ Mount this directory into the Stovo Connector Host, or register entry point in `
 
 
 @cli.command("host")
-@click.option("--dir", "connectors_dir", default="./connectors", help="Directory containing connector plugins")
-@click.option("--host", default="0.0.0.0", help="HTTP bind host")
-@click.option("--port", default=8080, type=int, help="HTTP bind port")
-@click.option("--uds", default=None, help="Unix domain socket path")
-@click.option("--token", default=None, help="Bearer authorization token")
+@click.option(
+    "--dir",
+    "connectors_dir",
+    default="./connectors",
+    envvar="CONNECTOR_DIR",
+    help="Directory containing connector plugins",
+)
+@click.option("--host", default="0.0.0.0", envvar="CONNECTOR_HOST", help="HTTP bind host")
+@click.option("--port", default=8080, type=int, envvar="CONNECTOR_PORT", help="HTTP bind port")
+@click.option("--uds", default=None, envvar="CONNECTOR_UDS", help="Unix domain socket path")
+@click.option("--token", default=None, envvar="CONNECTOR_AUTH_TOKEN", help="Bearer authorization token")
+@click.option("--state-file", default=None, envvar="CONNECTOR_STATE_FILE", help="Optional persistent connector state file")
 @click.option("--reload", is_flag=True, default=False, help="Enable auto-reload for development")
 def host_connectors(
     connectors_dir: str,
@@ -231,13 +238,19 @@ def host_connectors(
     port: int,
     uds: str | None,
     token: str | None,
+    state_file: str | None,
     reload: bool,
 ) -> None:
     """Run the Multi-Connector Host serving discovered connectors."""
     connectors = discover_connectors(directory=connectors_dir)
     click.echo(f"Discovered {len(connectors)} connector(s): {', '.join(connectors.keys()) or 'none'}")
 
-    app = create_multi_connector_app(connectors, auth_token=token)
+    app = create_multi_connector_app(
+        connectors,
+        auth_token=token,
+        state_file=state_file,
+        connector_loader=lambda: discover_connectors(directory=connectors_dir),
+    )
 
     if uds:
         click.echo(f"Starting Multi-Connector Host on Unix Domain Socket: {uds}")
