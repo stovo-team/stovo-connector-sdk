@@ -1,18 +1,10 @@
-FROM python:3.11-slim
-
+FROM rust:1.89-trixie AS builder
 WORKDIR /app
+COPY . .
+RUN cargo build --release --locked
 
-ENV PYTHONUNBUFFERED=1 \
-    PYTHONDONTWRITEBYTECODE=1
-
-COPY pyproject.toml README.md ./
-COPY src/ ./src/
-
-RUN pip install --no-cache-dir .
-
-# Create directory for mounted connector plugins
-RUN mkdir -p /connectors
-
-EXPOSE 8080
-
-CMD ["stovo-connector", "host", "--dir", "/connectors", "--host", "0.0.0.0", "--port", "8080"]
+FROM debian:trixie-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=builder /app/target/release/stovo-connector /usr/local/bin/stovo-connector
+ENTRYPOINT ["stovo-connector"]

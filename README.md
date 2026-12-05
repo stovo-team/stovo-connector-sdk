@@ -1,167 +1,43 @@
-# Stovo Connector SDK & Multi-Connector Host
+# Stovo Connector SDK (Rust)
 
-[![CI](https://github.com/stovo-team/stovo-connector-sdk/actions/workflows/ci.yml/badge.svg)](https://github.com/stovo-team/stovo-connector-sdk/actions/workflows/ci.yml)
-[![Template](https://img.shields.io/badge/GitHub-Template_Repository-blue.svg)](https://github.com/stovo-team/stovo-connector-sdk/generate)
+Rust SDK and protocol host for out-of-process Stovo Insight connectors. The SDK keeps the existing HTTP/JSON v1 wire contract so Rust services can replace the former Python host without changing Insight clients.
 
-Python SDK and multi-tenant host runner for building **out-of-process data source connectors** (Jira, Notion, Slack, Google Drive, Confluence, GitLab, etc.) for **Stovo Insight**.
+## Build and test
 
-Connectors connect to an already-running Stovo Insight instance over standard HTTP/JSON or Unix Domain Sockets — **no modifications or recompilation of Stovo Insight core required**.
-
----
-
-## Key Features
-
-1. **Multi-Connector Host (Zero Container Bloat)**:
-   Host 10–50 connectors in a **single lightweight process/container** (~50MB RAM). No heavy Docker container per connector.
-2. **Zero Core Recompilation**:
-   Connectors are standalone modules. You can add or update connectors dynamically without touching the Rust worker or core indexing engine.
-3. **Unix Domain Socket (UDS) & HTTP Support**:
-   Connectors can run over local Unix sockets (`/var/run/stovo/connectors.sock`) for near-zero latency and zero open network ports, or standard HTTP.
-4. **Source-Authoritative Real-Time Authorization**:
-   Stovo Insight asks your connector (`POST /authorization:check`) in real time (2–5ms) on search queries.
-
----
-
-## Architecture
-
-```
-   ┌────────────────────────────────┐                    ┌──────────────────────────────────────────┐
-   │        Stovo Insight           │                    │         Stovo Connector Host             │
-   │         (Core Engine)          │                    │     (Single Process / ~50MB RAM)         │
-   │                                │                    │                                          │
-   │  ┌──────────────────────────┐  │   HTTP or UDS      │  ┌────────────────────────────────────┐  │
-   │  │   RemoteSourceAdapter    │──┼───────────────────>│  │ Multi-Connector ASGI Router        │  │
-   │  └──────────────────────────┘  │                    │  └──────┬──────────────┬──────────────┘  │
-   │                                │                    │         │              │                 │
-   │                                │                    │  ┌──────▼──────┐┌──────▼──────┐          │
-   │                                │                    │  │ JiraConnector││NotionConnector│ ...   │
-   │                                │                    │  └─────────────┘└─────────────┘          │
-   └────────────────────────────────┘                    └──────────────────────────────────────────┘
+```sh
+cargo fmt --all --check
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --locked
 ```
 
----
+## Connector host
 
-## Quick Start: Creating a New Connector
+Run `stovo-connector host --manifest connectors.json --listen 0.0.0.0:8080`. The JSON manifest maps connector kinds to isolated HTTP services:
 
-### 1. Scaffold a project in 2 seconds
-
-```bash
-pip install stovo-connector-sdk
-stovo-connector init jira
+```json
+{
+  "connectors": {
+    "calendar": "http://calendar-connector:8081",
+    "jira": "http://jira-connector:8082"
+  }
+}
 ```
 
-This generates:
-```text
-stovo-connector-jira/
-├── connector.py           # Core implementation inheriting BaseConnector
-├── pyproject.toml         # Packaging & entry point registration
-├── README.md
-└── tests/
-    └── test_connector.py  # Unit tests
-```
+Set `CONNECTOR_AUTH_TOKEN` to require bearer auth. `POST /connectors/reload` rereads the manifest; built-in connector kinds cannot be replaced. The host also supports Unix-domain sockets with `--uds /run/stovo/connectors.sock`. It routes connector calls over HTTP/JSON and does not load plugin source code into its process.
 
-### 2. Implement your connector logic in `connector.py`
+The stable connector routes are `/scopes`, `/backfill/begin`, `/backfill/continue`, `/events`, `/changes`, `/resources/{id}/snapshot`, `/authorization:check`, and `/citations:resolve`. Use `/connectors/{kind}/...` or root routes with `X-Connector-Kind`. `/health` and authenticated `/connectors` remain available.
 
-```python
-from stovo_connector_sdk import BaseConnector, ScopeItem, BackfillResponse, EventsResponse, ResourceSnapshot
+## CLI
 
-class JiraConnector(BaseConnector):
-    kind = "jira"
+- `stovo-connector test <url> [--kind <kind>]` validates the scopes, backfill, and events response shapes.
+- `stovo-connector init <kind>` creates a Rust project scaffold.
+- `stovo-connector host --manifest <path>` starts the routing host.
 
-    async def get_scopes(self) -> list[tuple[str, str]]:
-        return [("workspace-acme", "conn-jira-prod")]
+Connector implementations use the `Connector` async trait and `ConnectorHost` from this crate. See `examples/minimal_connector.rs` for the protocol fixture.
 
-    async def begin_backfill(self, tenant_id: str, connection_id: str, *, page_size: int = 100) -> BackfillResponse:
-        ...
+## Compatibility
 
-    async def list_events(self, cursor: str, *, limit: int = 100, **kwargs) -> EventsResponse:
-        ...
-
-    async def bulk_authorize(self, principal_id: str, operation, resource_ids, **kwargs):
-        ...
-```
-
----
-
-## Running with the Multi-Connector Host
-
-### Option A: Via CLI (Local / Development)
-
-Place your connector modules in a `./connectors` folder:
-
-```bash
-# Scan directory and host all connectors on HTTP
-stovo-connector host --dir ./connectors --port 8080 --token my-secret
-
-# Or run over a Unix Domain Socket (zero open ports)
-stovo-connector host --dir ./connectors --uds /var/run/stovo/connectors.sock --token my-secret
-```
-
-Each connector is automatically mounted at `/connectors/{kind}/*`:
-- `GET  /connectors/jira/scopes`
-- `GET  /connectors/jira/backfill/begin`
-- `POST /connectors/jira/authorization:check`
-
-Clients sending `X-Connector-Kind: jira` can also query the root endpoints directly.
-
-### Option B: Via Docker Compose (Single Container)
-
-```yaml
-services:
-  connectors-host:
-    image: stovo-connector-host:latest
-    ports:
-      - "8080:8080"
-    volumes:
-      - ./connectors:/connectors:ro
-    environment:
-      - CONNECTOR_AUTH_TOKEN=my-secret
-    restart: unless-stopped
-```
-
----
-
-## Validating with the SDK CLI
-
-Before connecting to Stovo Insight, validate your connector against the protocol suite:
-
-```bash
-stovo-connector test http://localhost:8080/connectors/jira --token my-secret
-```
-
-Output:
-```text
-Validating connector at: http://localhost:8080/connectors/jira
-
-  [PASS] GET /scopes (1 scopes discovered)
-  [PASS] GET /backfill/begin (1 snapshots returned)
-  [PASS] GET /events
-  [PASS] GET /resources/sample-1/snapshot
-  [PASS] POST /authorization:check
-  [PASS] POST /citations:resolve
-
-Summary: 6 passed, 0 failed
-```
-
----
-
-## Connecting to Stovo Insight
-
-In Stovo Insight:
-- **Connector Type**: `custom` (or `RemoteSourceAdapter`)
-- **Endpoint URL**: `http://connectors-host:8080/connectors/jira` (or `unix:///var/run/stovo/connectors.sock`)
-- **Bearer Token**: `my-secret`
-
----
-
-## Automated Tests
-
-Run test suite:
-```bash
-pytest
-```
-
----
+This is the Rust 0.2 SDK. Existing Python connector projects must be migrated to Rust or exposed as separately managed HTTP services before removing their Python runtime. The host itself remains language-neutral at the process boundary.
 
 ## License
 
